@@ -1,6 +1,6 @@
 //! The SideKit shell: title bar, navigation, home grid, settings and tool pages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::time::Duration;
 
@@ -76,10 +76,16 @@ pub struct SideKit {
     open_groups: HashMap<&'static str, bool>,
     group_gen: HashMap<&'static str, usize>,
     tool_views: HashMap<ToolId, AnyView>,
-    library: Entity<LibraryView>,
+    /// Made on the first visit to the AI Library (preloaded in the background after frame 1).
+    library: Option<Entity<LibraryView>>,
+    preloaded_library: Option<crate::library::Library>,
+    library_count: Option<usize>,
     /// Made on the first visit to the Workflows page.
     workflows: Option<Entity<WorkflowView>>,
     hovered_card: Option<ToolId>,
+    /// Cards and nav groups that have interacted and therefore need spring state.
+    animated_cards: HashSet<ToolId>,
+    animated_groups: HashSet<&'static str>,
     palette: Option<Entity<Palette>>,
     focus: FocusHandle,
     /// Smart detection: what the clipboard looks like, if a tool fits it.
@@ -88,19 +94,28 @@ pub struct SideKit {
     seen_clipboard: Option<String>,
     /// Bumped on every navigation so entry animations replay.
     epoch: usize,
-    hotkey: Hotkey,
+    startup_done: bool,
+    hotkey: Option<Hotkey>,
     tray: Tray,
-    _hotkey_task: Task<()>,
-    _tray_task: Task<()>,
+    _instance: crate::instance::Instance,
+    _wake_task: Task<()>,
+    _hotkey_task: Option<Task<()>>,
+    _tray_task: Option<Task<()>>,
+    _library_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl SideKit {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        instance: crate::instance::Instance,
+        wake_rx: async_channel::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && this.startup_done {
                 this.check_clipboard(cx);
             }
         });
@@ -113,35 +128,9 @@ impl SideKit {
                 }
             }
         });
-        let library = cx.new(|cx| LibraryView::new(window, cx));
-        // Moving between library items is navigation too, so Back can retrace it.
-        let lib_nav = cx.subscribe(&library, |this, _, ev: &LibraryEvent, cx| match ev {
-            LibraryEvent::Moved { from } => {
-                if this.view == View::Library {
-                    this.push_history((View::Library, Some(*from)));
-                    cx.notify();
-                }
-            }
-        });
-        let (mut hotkey, presses) = Hotkey::new();
-        hotkey.set(Settings::get(cx).hotkey);
-        let hotkey_task = cx.spawn_in(window, async move |this, cx| {
-            while presses.recv().await.is_ok() {
-                if this.update_in(cx, |this, window, cx| this.summon(window, cx)).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut tray = Tray::default();
-        tray.set(tray::SUPPORTED && Settings::get(cx).tray);
-        let tray_events = tray::events();
-        let tray_task = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(msg) = tray_events.recv().await {
-                let done = this.update_in(cx, |_, window, cx| match msg {
-                    TrayMsg::Open => tray::show(window, cx),
-                    TrayMsg::Quit => cx.quit(),
-                });
-                if done.is_err() {
+        let wake_task = cx.spawn_in(window, async move |_, cx| {
+            while wake_rx.recv().await.is_ok() {
+                if cx.update(|window, cx| tray::show(window, cx)).is_err() {
                     break;
                 }
             }
@@ -162,26 +151,94 @@ impl SideKit {
             open_groups: HashMap::new(),
             group_gen: HashMap::new(),
             tool_views: HashMap::new(),
-            library,
+            library: None,
+            preloaded_library: None,
+            library_count: None,
             workflows: None,
             hovered_card: None,
+            animated_cards: HashSet::new(),
+            animated_groups: HashSet::new(),
             palette: None,
             suggestion: None,
             seen_clipboard: None,
             focus,
             epoch: 0,
-            hotkey,
-            tray,
-            _hotkey_task: hotkey_task,
-            _tray_task: tray_task,
-            _subs: vec![activation, lib_nav, appearance],
+            startup_done: false,
+            hotkey: None,
+            tray: Tray::default(),
+            _instance: instance,
+            _wake_task: wake_task,
+            _hotkey_task: None,
+            _tray_task: None,
+            _library_task: None,
+            _subs: vec![activation, appearance],
         };
-        this.check_clipboard(cx);
         // TEST-HOOK
         if let Some(t) = std::env::var("SIDEKIT_OPEN").ok().and_then(|k| TOOLS.iter().find(|t| t.key == k)) {
             this.go(View::Tool(t.id), window, cx);
         }
         this
+    }
+
+    /// Deferred startup work: runs right after the first frame paints so the
+    /// window appears immediately without waiting on tray IPC, global hotkey
+    /// registration, clipboard inspection, or disk I/O for the AI library.
+    pub fn finish_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.startup_done {
+            return;
+        }
+        self.startup_done = true;
+
+        self.ensure_hotkey(window, cx);
+        if let Some(hk) = &mut self.hotkey {
+            hk.set(Settings::get(cx).hotkey);
+        }
+
+        self.tray.set(tray::SUPPORTED && Settings::get(cx).tray);
+        let tray_events = tray::events();
+        self._tray_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(msg) = tray_events.recv().await {
+                let done = this.update_in(cx, |_, window, cx| match msg {
+                    TrayMsg::Open => tray::show(window, cx),
+                    TrayMsg::Quit => cx.quit(),
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        self.check_clipboard(cx);
+
+        if self.library.is_none() && self.preloaded_library.is_none() {
+            let root = LibraryView::default_root();
+            let load = cx.background_spawn(async move { crate::library::Library::open(root) });
+            self._library_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let lib = load.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.library_count = Some(lib.items.len());
+                    if this.library.is_none() {
+                        this.preloaded_library = Some(lib);
+                    }
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    fn ensure_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hotkey.is_some() {
+            return;
+        }
+        let (hotkey, presses) = Hotkey::new();
+        self.hotkey = Some(hotkey);
+        self._hotkey_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while presses.recv().await.is_ok() {
+                if this.update_in(cx, |this, window, cx| this.summon(window, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Look at the clipboard and offer the matching tool (Settings → Smart detection).
@@ -248,10 +305,20 @@ impl SideKit {
         if let View::Tool(id) = v {
             self.ensure_tool(id, window, cx);
         }
+        if v == View::Library {
+            self.ensure_library(window, cx);
+        }
         if v == View::Workflows {
             self.ensure_workflows(window, cx);
         }
-        let stop = (self.view, if self.view == View::Library { self.library.read(cx).selected() } else { None });
+        let stop = (
+            self.view,
+            if self.view == View::Library {
+                self.library.as_ref().and_then(|l| l.read(cx).selected())
+            } else {
+                None
+            },
+        );
         self.push_history(stop);
         self.view = v;
         self.epoch += 1;
@@ -272,7 +339,8 @@ impl SideKit {
         while let Some((view, item)) = self.history.pop() {
             // Items deleted since are skipped, and so are stops that would change nothing.
             if let Some(id) = item {
-                if !self.library.update(cx, |v, cx| v.restore(id, window, cx)) {
+                let lib = self.ensure_library(window, cx);
+                if !lib.update(cx, |v, cx| v.restore(id, window, cx)) {
                     continue;
                 }
             } else if view == self.view {
@@ -288,13 +356,44 @@ impl SideKit {
     }
 
     fn ensure_tool(&mut self, id: ToolId, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ensure_mono_fonts(cx);
         if !self.tool_views.contains_key(&id) {
             let view = tools::create(id, window, cx);
             self.tool_views.insert(id, view);
         }
     }
 
+    fn ensure_library(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<LibraryView> {
+        crate::ensure_mono_fonts(cx);
+        if let Some(lib) = &self.library {
+            return lib.clone();
+        }
+        let data = self.preloaded_library.take();
+        let view = cx.new(|cx| match data {
+            Some(lib) => LibraryView::from_library(lib, window, cx),
+            None => LibraryView::new(window, cx),
+        });
+        self.library_count = Some(view.read(cx).count());
+        // Moving between library items is navigation too, so Back can retrace it.
+        let lib_nav = cx.subscribe(&view, |this, _, ev: &LibraryEvent, cx| match ev {
+            LibraryEvent::Moved { from } => {
+                if this.view == View::Library {
+                    this.push_history((View::Library, Some(*from)));
+                    cx.notify();
+                }
+            }
+        });
+        self._subs.push(lib_nav);
+        self.library = Some(view.clone());
+        view
+    }
+
+    fn library_count(&self, cx: &App) -> Option<usize> {
+        self.library.as_ref().map(|l| l.read(cx).count()).or(self.library_count)
+    }
+
     fn ensure_workflows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<WorkflowView> {
+        crate::ensure_mono_fonts(cx);
         self.workflows.get_or_insert_with(|| cx.new(|cx| WorkflowView::new(window, cx))).clone()
     }
 
@@ -347,8 +446,14 @@ impl SideKit {
             View::Tool(id) => Some(id),
             _ => None,
         };
-        let lib = self.library.read(cx);
-        let (library, lib_cmds) = (lib.palette_items(), lib.palette_commands(self.view == View::Library));
+        let (library, lib_cmds) = if let Some(lib) = &self.library {
+            let lib = lib.read(cx);
+            (lib.palette_items(), lib.palette_commands(self.view == View::Library))
+        } else if let Some(lib) = &self.preloaded_library {
+            (LibraryView::palette_items_from(lib), LibraryView::base_palette_commands())
+        } else {
+            (Vec::new(), LibraryView::base_palette_commands())
+        };
         let flows = WorkflowView::names();
         let palette = cx.new(|cx| Palette::new(current, library, lib_cmds, flows, window, cx));
         let sub = cx.subscribe_in(&palette, window, |this, _, ev: &PaletteEvent, window, cx| {
@@ -377,11 +482,11 @@ impl SideKit {
             PaletteAction::Library => self.go(View::Library, window, cx),
             PaletteAction::LibraryItem(id) => {
                 self.go(View::Library, window, cx);
-                self.library.update(cx, |v, cx| v.open_item(id, window, cx));
+                self.ensure_library(window, cx).update(cx, |v, cx| v.open_item(id, window, cx));
             }
             PaletteAction::Lib(action) => {
                 self.go(View::Library, window, cx);
-                self.library.update(cx, |v, cx| v.run(action, window, cx));
+                self.ensure_library(window, cx).update(cx, |v, cx| v.run(action, window, cx));
             }
             PaletteAction::Workflows => self.go(View::Workflows, window, cx),
             PaletteAction::Workflow(i, on_clipboard) => {
@@ -722,17 +827,19 @@ impl SideKit {
             )
             .child(
                 self.nav_item("nav-library", "library", "AI Library", self.view == View::Library, false, &pal)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(pal.text3)
-                            .px(px(7.))
-                            .py(px(1.))
-                            .rounded(px(10.))
-                            .bg(pal.subtle)
-                            .font_weight(FontWeight::NORMAL)
-                            .child(self.library.read(cx).count().to_string()),
-                    )
+                    .when_some(self.library_count(cx), |d, count| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(pal.text3)
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(10.))
+                                .bg(pal.subtle)
+                                .font_weight(FontWeight::NORMAL)
+                                .child(count.to_string()),
+                        )
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.go(View::Library, window, cx))),
             )
             .child(
@@ -745,16 +852,24 @@ impl SideKit {
             let open = g.open;
             let epoch = *self.group_gen.get(key).unwrap_or(&0);
             let p = pal;
-            let header = self
-                .nav_item(id!("grp-{key}"), g.icon, g.label, false, false, &pal)
-                .child(
-                    icon("chev-down", 14., p.text3).with_spring(
+            let chev: AnyElement = if self.animated_groups.contains(key) {
+                icon("chev-down", 14., p.text3)
+                    .with_spring(
                         id!("chev-{key}"),
                         SpringAnimation::new(spring_soft()).to(open),
                         |svg, ph| svg.with_transformation(Transformation::rotate(radians(PI * ph.0))),
-                    ),
-                )
+                    )
+                    .into_any_element()
+            } else {
+                icon("chev-down", 14., p.text3)
+                    .when(open, |svg| svg.with_transformation(Transformation::rotate(radians(PI))))
+                    .into_any_element()
+            };
+            let header = self
+                .nav_item(id!("grp-{key}"), g.icon, g.label, false, false, &pal)
+                .child(chev)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.animated_groups.insert(key);
                     this.open_groups.insert(key, !open);
                     *this.group_gen.entry(key).or_default() += 1;
                     cx.notify();
@@ -808,7 +923,9 @@ impl SideKit {
         let p = Pal::get(cx);
         let id = t.id;
         let hovered = self.hovered_card == Some(id);
-        div()
+        let animated = hovered || self.animated_cards.contains(&id);
+
+        let base = div()
             .id(id!("card-{}", t.key))
             .relative()
             .flex()
@@ -822,68 +939,98 @@ impl SideKit {
             .cursor_pointer()
             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                 if *h {
+                    this.animated_cards.insert(id);
                     this.hovered_card = Some(id);
                 } else if this.hovered_card == Some(id) {
                     this.hovered_card = None;
                 }
                 cx.notify();
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.go(View::Tool(id), window, cx)))
-            .child(
-                div()
-                    .size(px(44.))
-                    .rounded(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(t.icon, 22., p.accent).with_spring(
-                        id!("card-ic-{}", t.key),
-                        SpringAnimation::new(ui::spring_bouncy()).to(hovered),
-                        move |svg, ph| {
-                            let s = ph.interpolate(1.0f32, 1.08);
-                            svg.text_color(mix(p.accent, p.accent_text, ph.0.clamp(0., 1.)))
-                                .with_transformation(
-                                    Transformation::scale(size(s, s)).with_rotation(radians(ph.interpolate(0f32, -0.1047))),
-                                )
-                        },
-                    ))
-                    .with_spring(id!("card-tile-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), move |el, ph| {
-                        el.bg(mix(p.accent_soft, p.accent, ph.0.clamp(0., 1.)))
-                    }),
-            )
-            .when(fav, |d| {
-                d.child(div().absolute().top(px(16.)).right(px(16.)).child(icon("star.fill", 14., p.star)))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(t.name))
-                    .child(div().text_size(px(12.5)).line_height(relative(1.45)).text_color(p.text3).child(t.desc)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(16.))
-                    .child(icon("arrow", 16., p.accent))
-                    .with_spring(id!("card-go-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), |el, ph| {
-                        let v = ph.0.clamp(0., 1.);
-                        el.opacity(v).right(px(16. + 6. * (1. - v)))
-                    }),
-            )
-            .with_spring(id!("card-lift-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), move |el, ph| {
-                let v = ph.0.clamp(0., 1.2);
-                let mut shadow = p.shadow();
-                for s in &mut shadow {
-                    s.color.a *= v.min(1.);
-                }
-                el.top(px(-3. * v))
-                    .bg(p.card)
-                    .border_color(mix(p.stroke, p.stroke_strong, v.min(1.)))
-                    .shadow(shadow)
-            })
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, window, cx| this.go(View::Tool(id), window, cx)));
+
+        if !animated {
+            return base
+                .bg(p.card)
+                .border_color(p.stroke)
+                .child(
+                    div()
+                        .size(px(44.))
+                        .rounded(px(10.))
+                        .bg(p.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(t.icon, 22., p.accent)),
+                )
+                .when(fav, |d| {
+                    d.child(div().absolute().top(px(16.)).right(px(16.)).child(icon("star.fill", 14., p.star)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(t.name))
+                        .child(div().text_size(px(12.5)).line_height(relative(1.45)).text_color(p.text3).child(t.desc)),
+                )
+                .into_any_element();
+        }
+
+        base.child(
+            div()
+                .size(px(44.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(t.icon, 22., p.accent).with_spring(
+                    id!("card-ic-{}", t.key),
+                    SpringAnimation::new(ui::spring_bouncy()).to(hovered),
+                    move |svg, ph| {
+                        let s = ph.interpolate(1.0f32, 1.08);
+                        svg.text_color(mix(p.accent, p.accent_text, ph.0.clamp(0., 1.)))
+                            .with_transformation(
+                                Transformation::scale(size(s, s)).with_rotation(radians(ph.interpolate(0f32, -0.1047))),
+                            )
+                    },
+                ))
+                .with_spring(id!("card-tile-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), move |el, ph| {
+                    el.bg(mix(p.accent_soft, p.accent, ph.0.clamp(0., 1.)))
+                }),
+        )
+        .when(fav, |d| {
+            d.child(div().absolute().top(px(16.)).right(px(16.)).child(icon("star.fill", 14., p.star)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(t.name))
+                .child(div().text_size(px(12.5)).line_height(relative(1.45)).text_color(p.text3).child(t.desc)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(16.))
+                .child(icon("arrow", 16., p.accent))
+                .with_spring(id!("card-go-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), |el, ph| {
+                    let v = ph.0.clamp(0., 1.);
+                    el.opacity(v).right(px(16. + 6. * (1. - v)))
+                }),
+        )
+        .with_spring(id!("card-lift-{}", t.key), SpringAnimation::new(spring_soft()).to(hovered), move |el, ph| {
+            let v = ph.0.clamp(0., 1.2);
+            let mut shadow = p.shadow();
+            for s in &mut shadow {
+                s.color.a *= v.min(1.);
+            }
+            el.top(px(-3. * v))
+                .bg(p.card)
+                .border_color(mix(p.stroke, p.stroke_strong, v.min(1.)))
+                .shadow(shadow)
+        })
+        .into_any_element()
     }
 
     fn render_home(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1163,13 +1310,16 @@ impl SideKit {
                                 "s-hotkey",
                                 ui::setting_icon("keyboard", &pal),
                                 "Global shortcut",
-                                Some(match &self.hotkey.error {
+                                Some(match self.hotkey.as_ref().and_then(|h| h.error.as_ref()) {
                                     Some(e) if s.hotkey => e.clone().into(),
                                     _ => format!("Press {} in any app to open SideKit with your clipboard", hotkey::LABEL).into(),
                                 }),
-                                ui::toggle_labeled("s-hotkey-tg", s.hotkey, &pal, cx.listener(|this, _, _, cx| {
+                                ui::toggle_labeled("s-hotkey-tg", s.hotkey, &pal, cx.listener(|this, _, window, cx| {
                                     Settings::update(cx, |s| s.hotkey = !s.hotkey);
-                                    this.hotkey.set(Settings::get(cx).hotkey);
+                                    this.ensure_hotkey(window, cx);
+                                    if let Some(hk) = &mut this.hotkey {
+                                        hk.set(Settings::get(cx).hotkey);
+                                    }
                                     cx.notify();
                                 })),
                                 &pal,
@@ -1354,7 +1504,10 @@ impl Render for SideKit {
         let view = self.view;
         let content: AnyElement = match view {
             View::Home => self.render_home(window, cx),
-            View::Library => div().flex_1().min_h_0().flex().flex_col().child(self.library.clone()).into_any_element(),
+            View::Library => {
+                let lib = self.ensure_library(window, cx);
+                div().flex_1().min_h_0().flex().flex_col().child(lib).into_any_element()
+            }
             View::Workflows => {
                 let flows = self.ensure_workflows(window, cx);
                 div().flex_1().min_h_0().flex().flex_col().child(flows).into_any_element()

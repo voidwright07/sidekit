@@ -141,9 +141,15 @@ fn kind_word(w: &str) -> Option<Kind> {
 }
 
 impl LibraryView {
+    pub fn default_root() -> PathBuf {
+        Library::default_root().unwrap_or_else(|| std::env::temp_dir().join("SideKit").join("library"))
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let root = Library::default_root().unwrap_or_else(|| std::env::temp_dir().join("SideKit").join("library"));
-        let lib = Library::open(root);
+        Self::from_library(Library::open(Self::default_root()), window, cx)
+    }
+
+    pub fn from_library(lib: Library, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = line("", "Search, #tag, or a kind like \"skill\"", window, cx);
         let editor = code_editor("", "Write Markdown. Frontmatter sets the name, description and tags.", "markdown", window, cx);
         editor.update(cx, |s, cx| s.set_soft_wrap(true, window, cx));
@@ -177,12 +183,15 @@ impl LibraryView {
         self.lib.items.len()
     }
 
-    pub fn palette_items(&self) -> Vec<PaletteItem> {
-        self.lib
-            .items
+    pub fn palette_items_from(lib: &Library) -> Vec<PaletteItem> {
+        lib.items
             .iter()
             .map(|i| PaletteItem { id: i.id, title: i.title.clone(), summary: i.summary.clone(), kind: i.kind, tags: i.tags.clone() })
             .collect()
+    }
+
+    pub fn palette_items(&self) -> Vec<PaletteItem> {
+        Self::palette_items_from(&self.lib)
     }
 
     pub fn selected(&self) -> Option<u64> {
@@ -520,18 +529,26 @@ impl LibraryView {
         }
     }
 
-    pub fn palette_commands(&self, in_library: bool) -> Vec<PaletteCommand> {
+    pub fn base_palette_commands() -> Vec<PaletteCommand> {
         let mut out = Vec::new();
+        let mut add = |action, title: String, subtitle: &str, icon, keywords: &str| {
+            out.push(PaletteCommand { action, title, subtitle: subtitle.into(), icon, keywords: keywords.into(), contextual: false })
+        };
+        for k in KINDS {
+            add(LibAction::New(k), format!("New {}", k.label().to_lowercase()), k.blurb(), k.icon(), "create add library ai");
+        }
+        add(LibAction::Scan, "Scan Claude, Codex, Cursor & Copilot folders".into(), "Import skills, prompts, agents and rules from your home folder", "search", "import library find ai claude codex cursor copilot github");
+        add(LibAction::ImportFolder, "Import folder into library…".into(), "Find skills, prompts, agents and rules in a folder", "folder", "import library scan ai");
+        add(LibAction::ImportFiles, "Import files into library…".into(), "Add Markdown files to the AI library", "lines", "import library ai");
+        add(LibAction::OpenFolder, "Open library folder".into(), "Where the library's Markdown files live", "folder", "library files explorer finder");
+        out
+    }
+
+    pub fn palette_commands(&self, in_library: bool) -> Vec<PaletteCommand> {
+        let mut out = Self::base_palette_commands();
         let mut add = |action, title: String, subtitle: &str, icon, keywords: &str, contextual| {
             out.push(PaletteCommand { action, title, subtitle: subtitle.into(), icon, keywords: keywords.into(), contextual })
         };
-        for k in KINDS {
-            add(LibAction::New(k), format!("New {}", k.label().to_lowercase()), k.blurb(), k.icon(), "create add library ai", false);
-        }
-        add(LibAction::Scan, "Scan Claude, Codex, Cursor & Copilot folders".into(), "Import skills, prompts, agents and rules from your home folder", "search", "import library find ai claude codex cursor copilot github", false);
-        add(LibAction::ImportFolder, "Import folder into library…".into(), "Find skills, prompts, agents and rules in a folder", "folder", "import library scan ai", false);
-        add(LibAction::ImportFiles, "Import files into library…".into(), "Add Markdown files to the AI library", "lines", "import library ai", false);
-        add(LibAction::OpenFolder, "Open library folder".into(), "Where the library's Markdown files live", "folder", "library files explorer finder", false);
         let Some(item) = self.selected_item().filter(|_| in_library) else { return out };
         let t = &item.title;
         add(LibAction::Copy, format!("Copy \"{t}\""), "Put it on the clipboard, with placeholders filled in", "copy", "copy clipboard", true);

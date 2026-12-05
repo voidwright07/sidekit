@@ -3,6 +3,7 @@
 mod app;
 mod hotkey;
 mod icons;
+mod instance;
 mod library;
 mod library_view;
 mod logic;
@@ -17,6 +18,7 @@ mod tray;
 mod ui;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gpui_kit::component::Root;
@@ -30,6 +32,19 @@ use crate::settings::Settings;
 static MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 static MONO_MEDIUM: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
 static MONO_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf");
+static MONO_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Load the embedded monospace font family on demand (deferred past the first
+/// frame because the Home screen uses only the system UI font).
+pub fn ensure_mono_fonts(cx: &App) {
+    if !MONO_LOADED.swap(true, Ordering::AcqRel) {
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(MONO_REGULAR),
+            Cow::Borrowed(MONO_MEDIUM),
+            Cow::Borrowed(MONO_SEMIBOLD),
+        ]);
+    }
+}
 
 fn main() {
     let started = Instant::now();
@@ -40,16 +55,24 @@ fn main() {
             eprintln!("{what:>14}: {:?}", started.elapsed());
         }
     };
+
+    // Fast path: if SideKit is already running, bring it forward and exit before
+    // loading DirectX, DirectWrite, OLE, or GPUI.
+    let mut instance = match instance::Instance::acquire() {
+        instance::Acquire::HandedOff => {
+            mark("handoff");
+            return;
+        }
+        instance::Acquire::Primary(guard) => guard,
+    };
+    let wake_rx = instance.start_listener();
+    mark("instance");
+
     let app = gpui_kit::application().with_assets(icons::Assets);
     mark("platform");
     app.run(move |cx: &mut App| {
+        let mut instance = Some(instance);
         mark("run");
-        let _ = cx.text_system().add_fonts(vec![
-            Cow::Borrowed(MONO_REGULAR),
-            Cow::Borrowed(MONO_MEDIUM),
-            Cow::Borrowed(MONO_SEMIBOLD),
-        ]);
-        mark("fonts");
         gpui_kit::init(cx);
         mark("kit init");
 
@@ -75,6 +98,9 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
         let hidden = std::env::var_os("SIDEKIT_OPEN").is_some(); // TEST-HOOK
+        if hidden {
+            ensure_mono_fonts(cx);
+        }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -97,12 +123,17 @@ fn main() {
 
         cx.open_window(options, |window, cx| {
             mark("window");
-            let view = cx.new(|cx| app::SideKit::new(window, cx));
-            if trace {
-                window.on_next_frame(move |_, _| {
+            let guard = instance.take().expect("open_window runs once");
+            let view = cx.new(|cx| app::SideKit::new(guard, wake_rx, window, cx));
+            mark("view");
+            let deferred_view = view.clone();
+            window.on_next_frame(move |window, cx| {
+                if trace {
                     eprintln!("first frame after {:?}", started.elapsed());
-                });
-            }
+                }
+                ensure_mono_fonts(cx);
+                deferred_view.update(cx, |this, cx| this.finish_startup(window, cx));
+            });
             cx.new(|cx| Root::new(view, window, cx))
         })
         .expect("failed to open the main window");

@@ -1,4 +1,4 @@
-# SideKit installer for Windows — no Rust toolchain or admin rights required.
+﻿# SideKit installer for Windows — no Rust toolchain or admin rights required.
 #
 #   irm https://raw.githubusercontent.com/voidwright07/sidekit/master/install.ps1 | iex
 #
@@ -28,6 +28,7 @@
   $Exe = Join-Path $InstallDir "sidekit.exe"
   $Shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "SideKit.lnk"
   $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SideKit"
+  $GpuPrefsKey = "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences"
 
   function Say($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
@@ -60,6 +61,7 @@
     Stop-SideKit
     if (Test-Path $Shortcut) { Remove-Item $Shortcut -Force }
     if (Test-Path $UninstallKey) { Remove-Item $UninstallKey -Recurse -Force }
+    if (Test-Path $GpuPrefsKey) { Remove-ItemProperty -Path $GpuPrefsKey -Name $Exe -ErrorAction SilentlyContinue }
     Set-UserPath { param($p) $p | Where-Object { $_.TrimEnd("\") -ne $InstallDir } }
     if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force }
     Say "SideKit removed. Settings are kept in $env:APPDATA\SideKit (delete it to reset)."
@@ -114,6 +116,7 @@
 Get-Process sidekit -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq (Join-Path `$InstallDir 'sidekit.exe') } | Stop-Process -Force
 Remove-Item '$Shortcut' -Force -ErrorAction SilentlyContinue
 Remove-Item '$UninstallKey' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path '$GpuPrefsKey' -Name (Join-Path `$InstallDir 'sidekit.exe') -ErrorAction SilentlyContinue
 `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)
 `$cur = `$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 `$new = (@(`$cur -split ';' | Where-Object { `$_ -ne '' -and `$_.TrimEnd('\') -ne `$InstallDir }) -join ';')
@@ -143,6 +146,13 @@ Write-Host 'SideKit removed.'
       EstimatedSize = [int]((Get-Item $Exe).Length / 1KB)
     }
     foreach ($k in $props.Keys) { Set-ItemProperty -Path $UninstallKey -Name $k -Value $props[$k] }
+
+    # Prefer the integrated/power-saving GPU on hybrid-GPU laptops so D3D11
+    # startup does not wake a sleeping discrete GPU (~5-10x faster cold boot).
+    New-Item -Path $GpuPrefsKey -Force | Out-Null
+    if ($null -eq (Get-ItemProperty -Path $GpuPrefsKey -Name $Exe -ErrorAction SilentlyContinue)) {
+      Set-ItemProperty -Path $GpuPrefsKey -Name $Exe -Value "GpuPreference=1;"
+    }
 
     if (-not $NoPath) {
       Set-UserPath { param($p) if ($p | Where-Object { $_.TrimEnd("\") -eq $InstallDir }) { $p } else { $p + $InstallDir } }

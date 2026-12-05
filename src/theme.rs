@@ -185,7 +185,10 @@ pub fn system_dark(cx: &App) -> bool {
 pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     let pal = if dark { Pal::dark() } else { Pal::light() };
     cx.set_global(pal);
-    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let target = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+    if Theme::global(cx).mode != target {
+        Theme::change(target, None, cx);
+    }
 
     let t = Theme::global_mut(cx);
     t.font_family = UI_FONT.into();

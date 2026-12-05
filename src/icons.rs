@@ -4,6 +4,8 @@
 //! turned into a tiny SVG document on demand, so nothing is read from disk.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 
 use gpui_kit::{AssetSource, Hsla, Result, SharedString, Svg, prelude::*, px, svg};
 
@@ -124,8 +126,14 @@ const PATHS: &[(&str, &str)] = &[
     ("length", "M3 12h18M6 9l-3 3 3 3M18 9l3 3-3 3"),
 ];
 
+static PATH_MAP: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| PATHS.iter().copied().collect());
+
+static ICON_KEY_CACHE: LazyLock<RwLock<HashMap<String, SharedString>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_capacity(PATHS.len())));
+
 fn path_data(name: &str) -> Option<&'static str> {
-    PATHS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
+    PATH_MAP.get(name).copied()
 }
 
 /// Build the SVG document for `dt/<name>[@<stroke>][.fill]`.
@@ -163,9 +171,14 @@ impl AssetSource for Assets {
 
 /// A design icon at `size` px. SVGs do not inherit text color, so it is explicit.
 pub fn icon(name: &str, size: f32, color: impl Into<Hsla>) -> Svg {
-    svg()
-        .path(SharedString::from(format!("dt/{name}")))
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
+    let path = {
+        let cache = ICON_KEY_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        cache.get(name).cloned()
+    }
+    .unwrap_or_else(|| {
+        let key: SharedString = format!("dt/{name}").into();
+        let mut cache = ICON_KEY_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        cache.entry(name.to_string()).or_insert_with(|| key.clone()).clone()
+    });
+    svg().path(path).size(px(size)).flex_none().text_color(color)
 }

@@ -23,6 +23,35 @@ fn main() {
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the Windows icon: {e}");
         }
+
+        // Delay-load heavy graphics, COM, shell, and accessibility DLLs on MSVC so
+        // fast-path single-instance handoff skips mapping/initializing them entirely,
+        // and cold starts defer DLLs not needed for the initial frame.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-lib=delayimp");
+            // Suppress LNK4199 when a listed DLL has no direct imports in a given profile.
+            println!("cargo:rustc-link-arg=/IGNORE:4199");
+            for dll in [
+                "d3d11.dll",
+                "dxgi.dll",
+                "dcomp.dll",
+                "dwrite.dll",
+                "dwmapi.dll",
+                "ole32.dll",
+                "oleaut32.dll",
+                "shell32.dll",
+                "comctl32.dll",
+                "gdiplus.dll",
+                "uiautomationcore.dll",
+                "dbghelp.dll",
+                "icuuc.dll",
+                "imm32.dll",
+                "winmm.dll",
+                "userenv.dll",
+            ] {
+                println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+            }
+        }
     }
 }
 

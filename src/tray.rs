@@ -133,11 +133,17 @@ pub fn hide(window: &mut Window, cx: &mut App) {
 pub fn show(window: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     if let Some(hwnd) = hwnd(window) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOW, ShowWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOW);
             }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
         }
     }
     cx.activate(true);
